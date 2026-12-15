@@ -1,0 +1,343 @@
+# =============================================================================
+# CI - Veracode (CircleCI)
+#
+# Copia este archivo a .circleci/config.yml en tu repositorio.
+#
+# Variables de entorno del proyecto (Project Settings > Environment Variables):
+#   VERACODE_API_ID     Veracode API ID
+#   VERACODE_API_KEY    Veracode API Key
+#
+# Opcionales:
+#   SRCCLR_API_TOKEN    Token de SCA basado en agente (SCA se omite si no esta)
+#   VERACODE_APP_NAME   Nombre del perfil de aplicacion
+#                       Por defecto: {org}/{repo}
+#   VERACODE_BUSINESS_CRITICALITY
+#                       Solo se usa al crear el perfil
+#                       Por defecto: VeryHigh
+#
+# Seleccion de escaneo:
+#   push a la rama por defecto      -> Policy Scan (todos los artefactos, una carga)
+#   push a cualquier otra rama      -> Pipeline Scan (falla con cualquier hallazgo)
+#   pull request a rama por defecto -> Pipeline Scan (gate de politica)
+#   todos los anteriores            -> Escaneo IaC + SCA basado en agente (no bloqueante)
+#
+# Los pipelines de pull request necesitan la integracion GitHub App y un
+# trigger de pull_request (ver veracode-strategy.md). Los proyectos GitHub
+# OAuth y Bitbucket Cloud solo corren en push: ahi, un push a una rama con un
+# pull request abierto usa el gate de politica.
+#
+# La rama por defecto se detecta con pipeline.git.branch.is_default, asi que
+# no hay nombres de rama que editar. Los push de tags no ejecutan jobs.
+# =============================================================================
+
+version: 2.1
+
+executors:
+  java:
+    docker:
+      # Java para Pipeline Scan y el API Wrapper; Maven y Gradle para el
+      # autopackager. Cambia la imagen si tu build necesita otro toolchain.
+      - image: cimg/openjdk:17.0
+
+jobs:
+  # ===========================================================================
+  # PACKAGE: Escaneo IaC y de Secretos + autopackager de Veracode CLI
+  # ===========================================================================
+  package:
+    executor: java
+    steps:
+      - checkout
+
+      - run:
+          name: Instalar Veracode CLI
+          command: |
+            # Se instala fuera del checkout para que el CLI no se escanee
+            mkdir -p ~/veracode-cli
+            cd ~/veracode-cli
+            curl -fsS https://tools.veracode.com/veracode-cli/install | sh
+            ./veracode version
+
+      - run:
+          name: Escaneo IaC y de Secretos (no bloqueante)
+          command: |
+            if [ -z "${VERACODE_API_ID:-}" ] || [ -z "${VERACODE_API_KEY:-}" ]; then
+              echo "VERACODE_API_ID o VERACODE_API_KEY no esta configurado; se omite el Escaneo IaC y de Secretos."
+              exit 0
+            fi
+            # El CLI lee estos nombres
+            export VERACODE_API_KEY_ID="$VERACODE_API_ID"
+            export VERACODE_API_KEY_SECRET="$VERACODE_API_KEY"
+            ~/veracode-cli/veracode scan --source . --type directory --format table \
+              || echo "El Escaneo IaC y de Secretos termino con codigo de salida $? (no bloqueante)"
+
+      - run:
+          name: Ejecutar Autopackager de Veracode
+          command: |
+            mkdir -p verascan
+            ~/veracode-cli/veracode package --source . --output verascan --trust
+            ls -lhR verascan
+
+      - run:
+          name: Validar Artefactos
+          command: |
+            find verascan -type f \( \
+                -name "*.war" -o -name "*.jar" -o -name "*.ear" \
+                -o -name "*.zip" -o -name "*.apk" -o -name "*.ipa" \
+              \) | sort > artifact_list.txt
+            if [ ! -s artifact_list.txt ]; then
+              echo "ERROR: No se encontraron artefactos empaquetados"
+              exit 1
+            fi
+            echo "Artefactos encontrados ($(wc -l < artifact_list.txt)):"
+            cat artifact_list.txt
+
+      - persist_to_workspace:
+          root: .
+          paths:
+            - verascan
+            - artifact_list.txt
+
+  # ===========================================================================
+  # SCA: SCA basado en agente (no bloqueante)
+  # ===========================================================================
+  sca:
+    executor: java
+    steps:
+      - checkout
+
+      - run:
+          name: SCA Basado en Agente (no bloqueante)
+          command: |
+            if [ -z "${SRCCLR_API_TOKEN:-}" ]; then
+              echo "SRCCLR_API_TOKEN no esta configurado; se omite el SCA basado en agente."
+              exit 0
+            fi
+            curl -sSL https://sca-downloads.veracode.com/ci.sh \
+              | bash -s -- scan --recursive --update-advisor \
+              || echo "El SCA basado en agente termino con codigo de salida $? (no bloqueante)"
+
+  # ===========================================================================
+  # PIPELINE SCAN
+  #   gate: pull-request -> evalua los hallazgos contra PR_GATE_POLICY
+  #   gate: branch       -> sin criterio de fallo, cualquier hallazgo falla
+  #                         (integraciones solo push: gate de politica si la
+  #                         rama tiene un pull request abierto)
+  # ===========================================================================
+  pipeline-scan:
+    executor: java
+    parameters:
+      gate:
+        type: enum
+        enum: [branch, pull-request]
+    environment:
+      PR_GATE_POLICY: Veracode Recommended Very High
+      GATE: << parameters.gate >>
+      INTEGRATION_SOURCE: << pipeline.integration_source >>
+    steps:
+      - attach_workspace:
+          at: .
+
+      - run:
+          name: Verificar Credenciales de Veracode
+          command: |
+            if [ -n "${VERACODE_API_ID:-}" ] && [ -n "${VERACODE_API_KEY:-}" ]; then
+              exit 0
+            fi
+            if [ -n "${CIRCLE_PR_NUMBER:-}" ]; then
+              echo "Pull request desde un fork: CircleCI no le pasa secretos. Se omite el Pipeline Scan."
+              circleci-agent step halt
+              exit 0
+            fi
+            echo "ERROR: Configura VERACODE_API_ID y VERACODE_API_KEY en Project Settings > Environment Variables"
+            exit 1
+
+      - run:
+          name: Descargar Pipeline Scanner
+          command: |
+            curl -fsSO https://downloads.veracode.com/securityscan/pipeline-scan-LATEST.zip
+            unzip -o pipeline-scan-LATEST.zip pipeline-scan.jar
+
+      - run:
+          name: Ejecutar Pipeline Scan
+          # Un escaneo puede durar hasta 60 minutos
+          no_output_timeout: 60m
+          command: |
+            USE_POLICY=0
+            if [ "$GATE" = "pull-request" ]; then
+              USE_POLICY=1
+            elif [ -n "${CIRCLE_PULL_REQUEST:-}" ]; then
+              # Los proyectos GitHub App tienen un pipeline de pull request aparte
+              case "$INTEGRATION_SOURCE" in
+                github_app|github_server) ;;
+                *) USE_POLICY=1 ;;
+              esac
+            fi
+
+            GATE_ARGS=()
+            if [ "$USE_POLICY" -eq 1 ]; then
+              GATE_ARGS=(--policy_name "$PR_GATE_POLICY")
+              echo "Pull request: ${CIRCLE_PULL_REQUEST:-desconocido}"
+              echo "Gate: politica '$PR_GATE_POLICY'"
+            else
+              echo "Push a rama ($INTEGRATION_SOURCE)"
+              echo "Gate: falla con cualquier hallazgo"
+            fi
+
+            mkdir -p scan_results
+            FAILED=0
+            FAILED_ARTIFACTS=""
+            INDEX=0
+
+            while IFS= read -r artifact; do
+              INDEX=$((INDEX + 1))
+              NAME=$(basename "$artifact")
+              echo "=========================================="
+              echo "Escaneando [$INDEX]: $artifact"
+              echo "=========================================="
+
+              rm -f results.json filtered_results.json
+              set +e
+              java -jar pipeline-scan.jar \
+                -f "$artifact" \
+                -vid "$VERACODE_API_ID" \
+                -vkey "$VERACODE_API_KEY" \
+                --issue_details true \
+                "${GATE_ARGS[@]}" \
+                < /dev/null
+              RC=$?
+              set -e
+
+              # 0 = paso, 1-200 = hallazgos que fallaron el gate, 253-255 = error o timeout
+              if [ "$RC" -ge 253 ]; then
+                echo "ERROR: Error de escaneo para $NAME (salida $RC)"
+                FAILED=1; FAILED_ARTIFACTS="$FAILED_ARTIFACTS $NAME"
+              elif [ "$RC" -ne 0 ]; then
+                echo "ERROR: $RC hallazgo(s) fallaron el gate para $NAME"
+                FAILED=1; FAILED_ARTIFACTS="$FAILED_ARTIFACTS $NAME"
+              else
+                echo "Pipeline Scan aprobado para $NAME"
+              fi
+
+              for f in results.json filtered_results.json; do
+                if [ -f "$f" ]; then
+                  mv "$f" "scan_results/${INDEX}_${NAME}_${f}"
+                fi
+              done
+            done < artifact_list.txt
+
+            if [ "$FAILED" -eq 1 ]; then
+              echo "ERROR: Pipeline Scan fallo para:$FAILED_ARTIFACTS"
+              exit 1
+            fi
+            echo "Todos los Pipeline Scans aprobados"
+
+      - store_artifacts:
+          path: scan_results
+          destination: pipeline-scan-results
+
+  # ===========================================================================
+  # POLICY SCAN: push a la rama por defecto
+  # ===========================================================================
+  policy-scan:
+    executor: java
+    steps:
+      - attach_workspace:
+          at: .
+
+      - run:
+          name: Verificar Credenciales de Veracode
+          command: |
+            if [ -z "${VERACODE_API_ID:-}" ] || [ -z "${VERACODE_API_KEY:-}" ]; then
+              echo "ERROR: Configura VERACODE_API_ID y VERACODE_API_KEY en Project Settings > Environment Variables"
+              exit 1
+            fi
+
+      - run:
+          name: Descargar Veracode Java API Wrapper
+          command: |
+            BASE=https://repo1.maven.org/maven2/com/veracode/vosp/api/wrappers/vosp-api-wrappers-java
+            VERSION=$(curl -fsS "$BASE/maven-metadata.xml" | sed -n 's:.*<release>\(.*\)</release>.*:\1:p')
+            if [ -z "$VERSION" ]; then
+              echo "ERROR: No se pudo resolver la version del API Wrapper"
+              exit 1
+            fi
+            echo "Version del API Wrapper: $VERSION"
+            curl -fsSL "$BASE/${VERSION}/vosp-api-wrappers-java-${VERSION}.jar" -o VeracodeJavaAPI.jar
+
+      - run:
+          name: Upload and Scan
+          environment:
+            PIPELINE_NUMBER: << pipeline.number >>
+          command: |
+            APP_NAME="${VERACODE_APP_NAME:-$CIRCLE_PROJECT_USERNAME/$CIRCLE_PROJECT_REPONAME}"
+            SCAN_VERSION="${CIRCLE_BRANCH}-${PIPELINE_NUMBER}-${CIRCLE_BUILD_NUM}"
+            echo "Perfil de Aplicacion Veracode: $APP_NAME"
+            echo "Criticidad de Negocio: ${VERACODE_BUSINESS_CRITICALITY:-VeryHigh}"
+            echo "Version del Policy Scan: $SCAN_VERSION"
+
+            java -jar VeracodeJavaAPI.jar \
+              -vid "$VERACODE_API_ID" \
+              -vkey "$VERACODE_API_KEY" \
+              -action UploadAndScan \
+              -appname "$APP_NAME" \
+              -createprofile true \
+              -criticality "${VERACODE_BUSINESS_CRITICALITY:-VeryHigh}" \
+              -filepath verascan \
+              -version "$SCAN_VERSION"
+
+# =============================================================================
+# WORKFLOWS
+#
+# Cada pipeline ejecuta un workflow; cada workflow tiene su propio workspace,
+# por eso cada uno ejecuta el job package. Los jobs sin filtros de tags nunca
+# corren en tags. La condicion de integration_source va primero para que
+# pipeline.event.name solo se lea en las integraciones que lo definen.
+# =============================================================================
+workflows:
+  # Push (merge) a la rama por defecto
+  veracode-default-branch:
+    when: >-
+      pipeline.git.branch.is_default
+      and not ((pipeline.integration_source == "github_app"
+      or pipeline.integration_source == "github_server")
+      and pipeline.event.name == "pull_request")
+    jobs:
+      - package
+      - sca
+      - policy-scan:
+          requires:
+            - package
+
+  # Push a cualquier otra rama
+  veracode-branch:
+    when: >-
+      not pipeline.git.branch.is_default
+      and not ((pipeline.integration_source == "github_app"
+      or pipeline.integration_source == "github_server")
+      and pipeline.event.name == "pull_request")
+    jobs:
+      - package
+      - sca
+      - pipeline-scan:
+          gate: branch
+          requires:
+            - package
+
+  # Pull request a la rama por defecto (trigger pull_request de GitHub App)
+  veracode-pull-request:
+    when: >-
+      not pipeline.git.branch.is_default
+      and (pipeline.integration_source == "github_app"
+      or pipeline.integration_source == "github_server")
+      and pipeline.event.name == "pull_request"
+    jobs:
+      # Los nombres -pr separan sus estados de commit de los del pipeline de push
+      - package:
+          name: package-pr
+      - sca:
+          name: sca-pr
+      - pipeline-scan:
+          name: pipeline-scan-pr
+          gate: pull-request
+          requires:
+            - package-pr

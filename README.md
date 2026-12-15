@@ -34,6 +34,7 @@ Common flow on every platform:
 | Azure DevOps | [`ado/`](./ado) | Yes | Yes | Yes |
 | AWS CodeBuild | [`aws/`](./aws) | Yes | Yes | Yes |
 | Jenkins (Linux, Windows) | [`jenkins/`](./jenkins) | Yes | Yes | Yes |
+| CircleCI | [`circleci/`](./circleci) | Yes | Yes | Yes |
 
 Each language folder contains the pipeline file and a `veracode-strategy.md` with setup, job details, customization, and troubleshooting.
 
